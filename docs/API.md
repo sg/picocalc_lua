@@ -83,7 +83,7 @@ This API has been in part influenced by the [CC:Tweaked](https://tweaked.cc/) AP
 	- [`polygon(points, color)`](#polygonpoints-color)
 	- [`polygonFill(points, color)`](#polygonfillpoints-color)
 	- [`triangle(c1, x1, y1, c2, x2, y2, c3, x3, y3)`](#trianglec1-x1-y1-c2-x2-y2-c3-x3-y3)
-	- [`enableBuffer(mode, [dirty])`](#enablebuffermode-dirty)
+	- [`enableBuffer(mode)`](#enablebuffermode)
 	- [`blitBuffer()`](#blitbuffer)
 	- [`getBufferMode()`](#getbuffermode)
 	- [`loadBMPSprites(filename, [width], [height], [mask])`](#loadbmpspritesfilename-width-height-mask)
@@ -790,10 +790,10 @@ Draw a triangle with each vertex shaded by a different color
 2. `x3 : number` - The horizontal position of the third vertex in pixels
 3. `y3 : number` - The vertical position of the third vertex in pixels
 
-## `enableBuffer(mode, [dirty])`
+## `enableBuffer(mode)`
 Enables or disables a framebuffer mode. While the framebuffer is enabled, no drawing functions will be reflected on the screen until the framebuffer is blitted, or the framebuffer is disabled. Valid mode values:
 - `0`: Direct LCD drawing (disable framebuffer)
-- `1`: PSRAM, slower access but does not use system RAM
+- `1`: PSRAM, stores the pixel data outside system RAM
 - `2`: RAM, faster than PSRAM but with lower color depth (RGB565 is converted to RGB233 automatically) and uses ~100KB of RAM
 
 The RAM framebuffer is dynamically allocated when enabled and freed when disabled.
@@ -807,11 +807,13 @@ The RAM framebuffer is dynamically allocated when enabled and freed when disable
 ## `blitBuffer()`
 Blit the contents of the framebuffer to the screen
 
+For a moving sprite, clear the screen once. On each step, restore the previous background, draw the sprite at its new position and call `draw.blitBuffer()`. A full-screen clear on every step forces a full transfer.
+
 ## `getBufferMode()`
 Gets the framebuffer mode currently active
 
 **Returns**
-1. `integer` - `0` for direct drawing, `1` for PSRAM, `2` for RAM, as passed to [`enableBuffer`](#enablebuffermode-dirty)
+1. `integer` - `0` for direct drawing, `1` for PSRAM, `2` for RAM, as passed to [`enableBuffer`](#enablebuffermode)
 
 ## `loadBMPSprites(filename, [width], [height], [mask])`
 Loads a spritesheet to memory for blitting sprites to the screen. Formats supported are 24bit and 32bit BMP, sprites are indexed top left to bottom right as an atlas
