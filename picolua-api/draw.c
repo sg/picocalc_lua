@@ -281,6 +281,11 @@ static int l_draw_triangle_shaded(lua_State* L) {
 	return 0;
 }
 
+static bool sprite_read_exact(FIL* file, void* dest, UINT size) {
+	UINT got = 0;
+	return f_read(file, dest, size, &got) == FR_OK && got == size;
+}
+
 /* BMP loading */
 
 typedef struct __attribute__((__packed__)) {
@@ -306,114 +311,100 @@ typedef struct __attribute__((__packed__)) {
 	unsigned int   biClrImportant;
 } INFOHEADER;
 
-typedef struct __attribute__((__packed__)) {
-	unsigned char  b;
-	unsigned char  g;
-	unsigned char  r;
-} IMAGE;
-
 static int l_draw_load_spritesheet_bmp(lua_State* L) {
 	const char* filename = luaL_checkstring(L, 1);
 	int spr_width = luaL_optinteger(L, 2, 0);
 	int spr_height = luaL_optinteger(L, 3, 0);
 	Color spr_mask = luaL_optinteger(L, 4, RGB(255, 0, 255));
+	Spritesheet* sprite = l_newsprite(L);
 	FIL file;
 	FILEHEADER fh;
 	INFOHEADER ih;
-	
+
 	FRESULT res = f_open(&file, filename, FA_READ);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-	res = f_read(&file, &fh, sizeof(FILEHEADER), NULL);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-	res = f_read(&file, &ih, sizeof(INFOHEADER), NULL);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-
-	if (!(fh.fileMarker1 == 'B' && fh.fileMarker2 == 'M' && (ih.bitPix == 24 || ih.bitPix == 32))) {
-		f_close(&file);
-		return luaL_error(L, "invalid or unsupported BMP format");
+	if (res != FR_OK) return luaL_error(L, "%s", fs_error_strings[res]);
+	const char* problem = "invalid or unsupported BMP format";
+	if (!sprite_read_exact(&file, &fh, sizeof fh) || !sprite_read_exact(&file, &ih, sizeof ih)) goto done;
+	if (fh.fileMarker1 != 'B' || fh.fileMarker2 != 'M' || ih.biSize < sizeof ih || ih.planes != 1 ||
+		(ih.bitPix != 24 && ih.bitPix != 32)) goto done;
+	// Also accept 32-bit BI_BITFIELDS files with the usual BGR byte order.
+	if (ih.biCompression != 0) {
+		uint32_t masks[3];
+		if (ih.biCompression != 3 || ih.bitPix != 32 || !sprite_read_exact(&file, masks, sizeof masks) ||
+			masks[0] != 0xff0000 || masks[1] != 0xff00 || masks[2] != 0xff) goto done;
 	}
 
-	// a height below zero is an image stored top row first, which this does not read
-	if (ih.width < 1 || ih.width > INT16_MAX || ih.height < 1 || ih.height > INT16_MAX) {
-		f_close(&file);
-		return luaL_error(L, "invalid or unsupported BMP format");
-	}
+	// A negative height denotes top-down storage, which we don't support.
+	if (ih.width < 1 || ih.width > INT16_MAX || ih.height < 1 || ih.height > INT16_MAX) goto done;
+	int bytes = ih.bitPix / 8;
+	int stride = (ih.width * bytes + 3) & ~3;
+	if (fh.imageDataOffset < f_tell(&file) || fh.imageDataOffset < sizeof fh + (uint64_t)ih.biSize ||
+		fh.imageDataOffset + (uint64_t)stride * ih.height > f_size(&file)) goto done;
 
 	if (spr_width == 0) spr_width = ih.width;
 	if (spr_height == 0) spr_height = ih.height;
-
 	if (spr_width < 1 || spr_height < 1 || ih.width % spr_width != 0 || ih.height % spr_height != 0) {
-		f_close(&file);
-		return luaL_error(L, "image size is not a multiple of sprite size");
+		problem = "image size is not a multiple of sprite size";
+		goto done;
 	}
 
-	Spritesheet* sprite = l_newsprite(L);
+	int across = ih.width / spr_width;
 	sprite->mask = spr_mask;
-	const char* problem = sprite_alloc(sprite, spr_width, spr_height, (ih.width / spr_width) * (ih.height / spr_height));
-	if (problem) {
-		f_close(&file);
-		return luaL_error(L, problem);
-	}
+	problem = sprite_alloc(sprite, spr_width, spr_height, across * (ih.height / spr_height));
+	if (problem) goto done;
 
-	int pix_bytes = ih.bitPix / 8;
-	int atlas_width = ih.width / sprite->width; // width of bmp in sprites
-	// each row of the file is filled out to a multiple of four bytes
-	int padding_bytes = (4 - (ih.width * pix_bytes) % 4) % 4;
-	u8 b, g, r;
-	int bmp_x, bmp_y;
-	for (int i = 0; i < sprite->count; i++) {
-		for (int y = 0; y < sprite->height; y++) {
-			// find one sequential sprite's row in bmp
-			bmp_x = (i % atlas_width) * sprite->width;
-			bmp_y = ih.height - 1 - ((i / atlas_width) * (sprite->height) + y);
-			f_lseek(&file, fh.imageDataOffset + (bmp_x + bmp_y * ih.width) * pix_bytes + bmp_y * padding_bytes);
-			for (int x = 0; x < sprite->width; x++) {
-				f_read(&file, &b, 1, NULL);
-				f_read(&file, &g, 1, NULL);
-				f_read(&file, &r, 1, NULL);
-				if (pix_bytes == 4) f_read(&file, NULL, 1, NULL); // 32bit alpha
-				sprite->bitmap[x + (y * sprite->width) + (i * sprite->width * sprite->height)] = RGB(r, g, b);
+	// Read in file order. A small fixed buffer also consumes the unused alpha byte.
+	problem = "could not read BMP pixels";
+	if (f_lseek(&file, fh.imageDataOffset) != FR_OK || f_tell(&file) != fh.imageDataOffset) goto done;
+	for (int y = ih.height - 1; y >= 0; --y) {
+		u8 block[96];
+		for (int x = 0; x < ih.width;) {
+			int n = sizeof block / bytes;
+			if (n > ih.width - x) n = ih.width - x;
+			if (!sprite_read_exact(&file, block, n * bytes)) goto done;
+			for (int i = 0; i < n; ++i, ++x) {
+				const u8* px = &block[i * bytes];
+				int id = (y / spr_height) * across + x / spr_width;
+				int dest = (id * spr_height + y % spr_height) * spr_width + x % spr_width;
+				sprite->bitmap[dest] = RGB(px[2], px[1], px[0]);
 			}
 		}
+		int pad = stride - ih.width * bytes;
+		if (pad && !sprite_read_exact(&file, block, pad)) goto done;
 	}
+	problem = NULL;
 
-	f_close(&file);
-
-	return 1;
+done:
+	res = f_close(&file);
+	if (!problem && res == FR_OK) return 1;
+	free(sprite->bitmap);
+	sprite->bitmap = NULL;
+	return luaL_error(L, "%s", problem ? problem : fs_error_strings[res]);
 }
 
+// .spr uses seven little-endian header bytes, with no struct padding.
 static int l_draw_load_spritesheet(lua_State* L) {
 	const char* filename = luaL_checkstring(L, 1);
-	FIL file;
-
-	FRESULT res = f_open(&file, filename, FA_READ);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-	
 	Spritesheet* sprite = l_newsprite(L);
+	FIL file;
+	FRESULT res = f_open(&file, filename, FA_READ);
+	if (res != FR_OK) return luaL_error(L, "%s", fs_error_strings[res]);
 
-	// the sizes are checked before they reach the sheet, as the file may hold anything
-	i16 width = 0, height = 0;
-	u8 count = 0;
-	UINT got = 0;
-	res = f_read(&file, &width, sizeof(width), &got);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_read(&file, &height, sizeof(height), &got);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_read(&file, &count, sizeof(count), &got);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_read(&file, &sprite->mask, sizeof(sprite->mask), &got);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-
-	const char* problem = sprite_alloc(sprite, width, height, count);
-	if (problem) { f_close(&file); return luaL_error(L, problem); }
-
-	UINT bitmap_size = sprite->width * sprite->height * sprite->count * sizeof(Color);
-	res = f_read(&file, sprite->bitmap, bitmap_size, &got);
-	f_close(&file);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-	if (got != bitmap_size) return luaL_error(L, "sprite file is shorter than its sizes say");
-
-	return 1;
+	u8 header[7];
+	const char* problem = "could not read sprite header";
+	if (sprite_read_exact(&file, header, sizeof header)) {
+		sprite->mask = header[5] | (header[6] << 8);
+		problem = sprite_alloc(sprite, header[0] | (header[1] << 8),
+			header[2] | (header[3] << 8), header[4]);
+		if (!problem && !sprite_read_exact(&file, sprite->bitmap,
+				sprite->width * sprite->height * sprite->count * sizeof(Color)))
+			problem = "could not read sprite pixels";
+	}
+	res = f_close(&file);
+	if (!problem && res == FR_OK) return 1;
+	free(sprite->bitmap);
+	sprite->bitmap = NULL;
+	return luaL_error(L, "%s", problem ? problem : fs_error_strings[res]);
 }
 
 static int l_draw_new_spritesheet(lua_State* L) {
@@ -432,29 +423,26 @@ static int l_draw_new_spritesheet(lua_State* L) {
 	return 1;
 }
 
+static bool sprite_write_exact(FIL* file, const void* src, UINT size) {
+	UINT written = 0;
+	return f_write(file, src, size, &written) == FR_OK && written == size;
+}
+
 static int l_draw_sprite_save(lua_State* L) {
 	Spritesheet* sprite = l_usablesprite(L, 1);
 	const char* filename = luaL_checkstring(L, 2);
 	FIL file;
-
 	FRESULT res = f_open(&file, filename, FA_WRITE | FA_CREATE_ALWAYS);
-	if (res != FR_OK) return luaL_error(L, fs_error_strings[res]);
-	
-	res = f_write(&file, &sprite->width, sizeof(sprite->width), NULL);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_write(&file, &sprite->height, sizeof(sprite->height), NULL);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_write(&file, &sprite->count, sizeof(sprite->count), NULL);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-	res = f_write(&file, &sprite->mask, sizeof(sprite->mask), NULL);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
+	if (res != FR_OK) return luaL_error(L, "%s", fs_error_strings[res]);
 
-	int bitmap_size = sprite->width * sprite->height * sprite->count * sizeof(Color);
-	res = f_write(&file, sprite->bitmap, bitmap_size, NULL);
-	if (res != FR_OK) { f_close(&file); return luaL_error(L, fs_error_strings[res]); }
-
-	f_close(&file);
-
+	const u8 header[] = {
+		sprite->width, sprite->width >> 8, sprite->height, sprite->height >> 8,
+		sprite->count, sprite->mask, sprite->mask >> 8
+	};
+	UINT size = sprite->width * sprite->height * sprite->count * sizeof(Color);
+	bool ok = sprite_write_exact(&file, header, sizeof header) && sprite_write_exact(&file, sprite->bitmap, size);
+	res = f_close(&file);
+	if (!ok || res != FR_OK) return luaL_error(L, "sprite write failed");
 	return 0;
 }
 
